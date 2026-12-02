@@ -1,7 +1,10 @@
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
+#include <ESP_I2S.h>
 #include <Wire.h>
 #include <lvgl.h>
+#include <XPowersLib.h>
+#include <math.h>
 
 #include "Pet_v2.h"
 #include "Storage_v2.h"
@@ -9,10 +12,17 @@
 namespace {
 constexpr int screenSize = 466;
 constexpr uint8_t touchAddress = 0x5a;
+constexpr uint8_t pmuAddress = 0x34;
+constexpr uint8_t codecAddress = 0x18;
 constexpr uint32_t saveInterval = 30000;
+constexpr uint32_t telemetryInterval = 10000;
+constexpr uint32_t buttonDebounceMs = 35;
+constexpr uint32_t audioSampleRate = 16000;
 
 Arduino_ESP32QSPI bus(12, 38, 4, 5, 6, 7);
 Arduino_CO5300 panel(&bus, 39, 0, screenSize, screenSize, 6, 0, 0, 0);
+I2SClass audio;
+XPowersPMU power;
 lv_color_t drawBuffer[screenSize * 20];
 lv_disp_draw_buf_t drawBufferDescriptor;
 lv_disp_drv_t displayDriver;
@@ -22,10 +32,88 @@ lv_obj_t *statusLabel;
 lv_obj_t *statsLabel;
 lv_obj_t *petShape;
 lv_obj_t *sleepLabel;
+lv_obj_t *batteryLabel;
+lv_obj_t *controlsLabel;
 bool storageReady = false;
+bool pmuReady = false;
+bool audioReady = false;
 bool dirty = false;
 uint32_t lastUpdate = 0;
 uint32_t lastSave = 0;
+uint32_t lastTelemetry = 0;
+uint32_t lastPmuPoll = 0;
+bool bootStablePressed = false;
+bool bootLastReading = false;
+uint32_t bootChangedAt = 0;
+uint8_t batteryPercent = 0;
+uint16_t batteryMillivolts = 0;
+
+bool codecWrite(uint8_t reg, uint8_t value) {
+    Wire.beginTransmission(codecAddress);
+    Wire.write(reg);
+    Wire.write(value);
+    return Wire.endTransmission(true) == 0;
+}
+
+bool initCodec() {
+    const struct { uint8_t reg; uint8_t value; uint16_t waitMs; } init[] = {
+        {0x00, 0x1f, 20}, {0x00, 0x00, 0}, {0x00, 0x80, 0},
+        {0x01, 0x3f, 0}, {0x02, 0x00, 0}, {0x03, 0x10, 0},
+        {0x04, 0x10, 0}, {0x05, 0x00, 0}, {0x06, 0x03, 0},
+        {0x07, 0x00, 0}, {0x08, 0xff, 0}, {0x00, 0x80, 0},
+        {0x09, 0x0c, 0}, {0x0a, 0x0c, 0}, {0x0d, 0x01, 0},
+        {0x0e, 0x02, 0}, {0x12, 0x00, 0}, {0x13, 0x10, 0},
+        {0x1c, 0x6a, 0}, {0x37, 0x08, 0}, {0x32, 0x8b, 0}
+    };
+    for (const auto &entry : init) {
+        if (!codecWrite(entry.reg, entry.value)) {
+            Serial.printf("[Audio] ES8311 register write failed: 0x%02x\n", entry.reg);
+            return false;
+        }
+        if (entry.waitMs) delay(entry.waitMs);
+    }
+    return true;
+}
+
+bool initAudio() {
+    audio.setPins(9, 45, 8, 10, 42);
+    if (!audio.begin(I2S_MODE_STD, audioSampleRate, I2S_DATA_BIT_WIDTH_16BIT,
+                     I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) {
+        Serial.println("[Audio] I2S initialization failed");
+        return false;
+    }
+    if (!initCodec()) {
+        audio.end();
+        return false;
+    }
+    pinMode(46, OUTPUT);
+    digitalWrite(46, HIGH);
+    return true;
+}
+
+void playTone(uint16_t frequency, uint16_t durationMs) {
+    if (!audioReady) return;
+    constexpr size_t frames = 256;
+    int16_t samples[frames * 2];
+    const uint32_t totalFrames = audioSampleRate * durationMs / 1000;
+    uint32_t writtenFrames = 0;
+    while (writtenFrames < totalFrames) {
+        const size_t count = min(frames, static_cast<size_t>(totalFrames - writtenFrames));
+        for (size_t i = 0; i < count; ++i) {
+            const float phase = 2.0f * PI * frequency * (writtenFrames + i) / audioSampleRate;
+            const int16_t sample = static_cast<int16_t>(sinf(phase) * 5000.0f);
+            samples[i * 2] = sample;
+            samples[i * 2 + 1] = sample;
+        }
+        const size_t bytes = count * 2 * sizeof(int16_t);
+        const size_t written = audio.write(reinterpret_cast<uint8_t *>(samples), bytes);
+        if (written != bytes) {
+            Serial.println("[Audio] I2S write failed");
+            break;
+        }
+        writtenFrames += count;
+    }
+}
 
 void flush(lv_disp_drv_t *driver, const lv_area_t *area, lv_color_t *pixels) {
     const uint32_t width = area->x2 - area->x1 + 1;
@@ -85,16 +173,23 @@ void refresh() {
 }
 
 enum class Action { Feed, Play, Clean, Sleep };
-void act(lv_event_t *event) {
-    const auto action = static_cast<Action>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+void performAction(Action action) {
     switch (action) {
-        case Action::Feed: pet.feed(); break;
-        case Action::Play: pet.play(); break;
-        case Action::Clean: pet.clean(); break;
-        case Action::Sleep: pet.isSleeping() ? pet.wake() : pet.sleep(); break;
+        case Action::Feed: pet.feed(); playTone(880, 80); break;
+        case Action::Play: pet.play(); playTone(1175, 100); break;
+        case Action::Clean: pet.clean(); playTone(988, 80); break;
+        case Action::Sleep:
+            pet.isSleeping() ? pet.wake() : pet.sleep();
+            playTone(pet.isSleeping() ? 440 : 660, 100);
+            break;
     }
     dirty = true;
     refresh();
+}
+
+void act(lv_event_t *event) {
+    const auto action = static_cast<Action>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    performAction(action);
 }
 
 lv_obj_t *button(const char *text, int x, int y, Action action) {
@@ -126,16 +221,56 @@ void createUi() {
     statsLabel = lv_label_create(screen);
     lv_obj_set_style_text_align(statsLabel, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(statsLabel, LV_ALIGN_TOP_MID, 0, 210);
+    batteryLabel = lv_label_create(screen);
+    lv_obj_align(batteryLabel, LV_ALIGN_TOP_MID, 0, 252);
+    controlsLabel = lv_label_create(screen);
+    lv_label_set_text(controlsLabel, "BOOT: Feed   POWER: Play");
+    lv_obj_align(controlsLabel, LV_ALIGN_TOP_MID, 0, 386);
     button("Feed", -65, 280, Action::Feed);
     button("Play", 65, 280, Action::Play);
     button("Clean", -65, 330, Action::Clean);
     sleepLabel = button("Sleep", 65, 330, Action::Sleep);
     refresh();
 }
+
+void updateBattery() {
+    if (!batteryLabel) return;
+    if (!pmuReady || !power.isBatteryConnect()) {
+        lv_label_set_text(batteryLabel, "Battery: unavailable");
+        return;
+    }
+    batteryPercent = static_cast<uint8_t>(power.getBatteryPercent());
+    batteryMillivolts = static_cast<uint16_t>(power.getBattVoltage());
+    lv_label_set_text_fmt(batteryLabel, "Battery %u%%  %umV%s",
+                          batteryPercent, batteryMillivolts,
+                          power.isCharging() ? "  Charging" : "");
+}
+
+void pollButtons(uint32_t now) {
+    const bool reading = digitalRead(0) == LOW;
+    if (reading != bootLastReading) {
+        bootLastReading = reading;
+        bootChangedAt = now;
+    }
+    if (now - bootChangedAt >= buttonDebounceMs && reading != bootStablePressed) {
+        bootStablePressed = reading;
+        if (bootStablePressed) performAction(Action::Feed);
+    }
+
+    if (pmuReady && now - lastPmuPoll >= 50) {
+        lastPmuPoll = now;
+        power.getIrqStatus();
+        if (power.isPekeyShortPressIrq()) performAction(Action::Play);
+        power.clearIrqStatus();
+    }
+}
 }
 
 void setup() {
     Serial.begin(115200);
+    pinMode(0, INPUT_PULLUP);
+    bootLastReading = digitalRead(0) == LOW;
+    bootStablePressed = bootLastReading;
     pet.init();
     storageReady = StorageV2::begin();
     if (!storageReady) {
@@ -151,6 +286,19 @@ void setup() {
     panel.fillScreen(RGB565_BLACK);
     panel.setBrightness(180);
     Wire.begin(15, 14, 400000);
+    pmuReady = power.begin(Wire, pmuAddress, 15, 14);
+    if (pmuReady) {
+        power.enableBattDetection();
+        power.enableBattVoltageMeasure();
+        power.enableVbusVoltageMeasure();
+        power.enableSystemVoltageMeasure();
+        power.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+        power.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ);
+        power.clearIrqStatus();
+        Serial.println("[Power] AXP2101 battery monitor and power-key polling ready");
+    } else {
+        Serial.println("[Power] AXP2101 not responding; battery and power-key unavailable");
+    }
     pinMode(40, OUTPUT);
     digitalWrite(40, LOW);
     delay(10);
@@ -159,6 +307,14 @@ void setup() {
     pinMode(11, INPUT);
     Wire.beginTransmission(touchAddress);
     if (Wire.endTransmission() != 0) Serial.println("[Touch] CST9217 not responding");
+    audioReady = initAudio();
+    if (!audioReady) {
+        pinMode(46, OUTPUT);
+        digitalWrite(46, LOW);
+        Serial.println("[Audio] ES8311 speaker feedback unavailable");
+    } else {
+        Serial.println("[Audio] ES8311 speaker feedback ready");
+    }
 
     lv_init();
     lv_disp_draw_buf_init(&drawBufferDescriptor, drawBuffer, nullptr, screenSize * 20);
@@ -174,6 +330,8 @@ void setup() {
     touchDriver.read_cb = readTouch;
     lv_indev_drv_register(&touchDriver);
     createUi();
+    updateBattery();
+    lastTelemetry = millis();
     Serial.println("[System] Waveshare AMOLED ready");
 }
 
@@ -184,6 +342,11 @@ void loop() {
     lastTick = tick;
     lv_timer_handler();
     const uint32_t now = millis();
+    pollButtons(now);
+    if (now - lastTelemetry >= telemetryInterval) {
+        updateBattery();
+        lastTelemetry = now;
+    }
     if (now - lastUpdate >= PET_UPDATE_INTERVAL) {
         pet.update();
         refresh();

@@ -150,7 +150,10 @@ cannot enter the bootloader, hold BOOT while connecting/resetting the board.
 This target uses the board's 466 x 466 CO5300 QSPI AMOLED and CST9217 touch
 controller, 16 MB flash, and 8 MB octal PSRAM. It runs the project's **minimal
 v2 pet engine**, with touch controls for feeding, playing, cleaning, and
-sleep/wake and LittleFS persistence. The original v1 web interface and the
+sleep/wake and LittleFS persistence. The GPIO0 BOOT button feeds the pet; a
+short AXP2101 power-key press plays with it. Battery percentage/voltage and
+charging status come from the onboard AXP2101. Action feedback tones use the
+onboard ES8311 speaker and I2S connection. The original v1 web interface and
 other optional peripherals and v2 features are not included in this target.
 The existing `esp32dev` and `native` environments remain available explicitly.
 
