@@ -31,9 +31,13 @@
  *====================*/
 #define LV_DISP_DEF_REFR_PERIOD 30  /* 30ms = ~33 FPS */
 #define LV_INDEV_DEF_READ_PERIOD 30
+#ifdef WAVESHARE_AMOLED_175
+#define LV_TICK_CUSTOM 0
+#else
 #define LV_TICK_CUSTOM 1
 #define LV_TICK_CUSTOM_INCLUDE "Arduino.h"
 #define LV_TICK_CUSTOM_SYS_TIME_EXPR (millis())
+#endif
 #define LV_DPI_DEF 130
 
 /*====================

@@ -5,9 +5,7 @@
 #include "Pet_v2.h"
 #include <ArduinoJson.h>
 
-PetEngine::PetEngine() {
-    memset(&_data, 0, sizeof(PetData));
-}
+PetEngine::PetEngine() : _data{} {}
 
 void PetEngine::init() {
     _data.name = "Tama";

@@ -139,6 +139,25 @@ This isn't a gadget. It's a mirror, hidden in pixels.
 
 ## Installation
 
+### Waveshare ESP32-S3-Touch-AMOLED-1.75 (experimental)
+
+Select the `waveshare-amoled-175` PlatformIO environment, or run
+`pio run -e waveshare-amoled-175` to build and
+`pio run -e waveshare-amoled-175 -t upload` to flash over USB-C.
+Use `pio device monitor -e waveshare-amoled-175` for diagnostics. If upload
+cannot enter the bootloader, hold BOOT while connecting/resetting the board.
+
+This target uses the board's 466 x 466 CO5300 QSPI AMOLED and CST9217 touch
+controller, 16 MB flash, and 8 MB octal PSRAM. It runs the project's **minimal
+v2 pet engine**, with touch controls for feeding, playing, cleaning, and
+sleep/wake and LittleFS persistence. The original v1 web interface and the
+other optional peripherals and v2 features are not included in this target.
+The existing `esp32dev` and `native` environments remain available explicitly.
+
+The PlatformIO build and physical hardware have not yet been verified for this
+target. In particular, touch orientation, display rendering and power-on
+behavior need a hardware check.
+
 ### What You'll Need:
 
 - ESP32 development board
